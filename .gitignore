@@ -4,13 +4,20 @@ __pycache__/
 build/
 dist/
 wheels/
-*.egg-info
+*.egg-info/
 
 # Virtual environments
 .venv
 .python-version
 
-# tempo files
+# OS
+.DS_Store
+
+# Data & large outputs
+data/
+outputs/checkpoints/
+
+# Temp files
 plan.md
 idea.md
 *.pdf

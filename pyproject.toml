@@ -1,7 +1,19 @@
 [project]
-name = "graduate"
+name = "chem-patchllm"
 version = "0.1.0"
-description = "Add your description here"
+description = "Dynamic chunking for chemical sequence modeling"
 readme = "README.md"
-requires-python = ">=3.13"
-dependencies = []
+requires-python = ">=3.12"
+dependencies = [
+    "rdkit",
+    "pandas",
+    "numpy",
+    "matplotlib",
+    "seaborn",
+    "tqdm",
+    "pytest",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+collect_ignore_glob = [".venv/*"]
