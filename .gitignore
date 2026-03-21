@@ -18,6 +18,5 @@ data/
 outputs/checkpoints/
 
 # Temp files
-plan.md
-idea.md
+*.md
 *.pdf
