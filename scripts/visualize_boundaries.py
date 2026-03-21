@@ -21,10 +21,10 @@ from src.boundary_annotator import (
     SyntaxRole,
 )
 from src.patching_strategies import (
-    fixed_boundary_mask,
-    syntax_aware_boundary_mask,
     chemistry_rule_boundary_mask,
     bpe_delim_boundary_mask,
+    ape_boundary_mask,
+    spe_boundary_mask,
     evaluate_strategy,
 )
 from src.ngram_entropy import ByteNgramModel
@@ -46,9 +46,8 @@ plt.rcParams.update({
 
 # 策略颜色映射
 STRATEGY_COLORS = {
-    "Fixed-4": "#E24A33",
-    "Fixed-8": "#348ABD",
-    "Syntax": "#988ED5",
+    "APE": "#E24A33",
+    "SPE": "#348ABD",
     "Chemistry": "#FBC15E",
     "BPE-delim": "#8EBA42",
     "Entropy": "#FFB5B8",
@@ -70,9 +69,8 @@ def plot_single_molecule_comparison(
     每行一个策略，用竖线标记边界位置，底部显示 SMILES 字符。
     """
     strategies = {
-        "Fixed-4": lambda s: fixed_boundary_mask(s, 4),
-        "Fixed-8": lambda s: fixed_boundary_mask(s, 8),
-        "Syntax": syntax_aware_boundary_mask,
+        "APE": ape_boundary_mask,
+        "SPE": spe_boundary_mask,
         "Chemistry": chemistry_rule_boundary_mask,
         "BPE-delim": bpe_delim_boundary_mask,
     }
@@ -202,9 +200,8 @@ def plot_entropy_with_boundaries(
 def print_batch_metrics(smiles_list: list[str], entropy_model: ByteNgramModel | None = None):
     """打印批量统计对比表"""
     strategies = {
-        "Fixed-4": lambda s: fixed_boundary_mask(s, 4),
-        "Fixed-8": lambda s: fixed_boundary_mask(s, 8),
-        "Syntax": syntax_aware_boundary_mask,
+        "APE": ape_boundary_mask,
+        "SPE": spe_boundary_mask,
         "BPE-delim": bpe_delim_boundary_mask,
     }
     if entropy_model is not None:
