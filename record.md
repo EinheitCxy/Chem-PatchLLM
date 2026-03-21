@@ -31,3 +31,29 @@
 
 ### 说明
 代码在本地完成，训练需要在远程 GPU 机器上执行（依赖 BLT + torch + xformers）。
+
+## 2026-03-21: 添加 APE 策略 + 清理 Fixed-K
+
+### 变更
+- `src/patching_strategies.py` — 删除 `fixed_boundary_mask`，新增 `ape_boundary_mask`（APE 正则切分）
+- `scripts/visualize_boundaries.py` — 策略列表替换 Fixed-4/8 为 APE
+- `tests/test_boundary_annotator.py` — 新增 6 个 APE 测试（25 tests 全部通过）
+- 重新生成 `outputs/` 所有图表和 `strategy_metrics.txt`
+
+### APE 结果
+- APE 与 Syntax 指标完全一致（F1=0.3545），说明 APE 正则等价于语法 token 边界
+- Entropy 仍为最优（F1=0.3749），优于文献方法 APE
+
+## 2026-03-21: 添加 SPE + 删除 Syntax
+
+### 变更
+- `src/patching_strategies.py` — 新增 `spe_boundary_mask`（SMILES Pair Encoding，使用 ChEMBL 预训练词表）
+- 删除 `syntax_aware_boundary_mask`（与 APE 完全等价）
+- `scripts/visualize_boundaries.py` — 策略列表加入 SPE，移除 Syntax
+- `tests/test_boundary_annotator.py` — 新增 4 个 SPE 测试（46 tests 全部通过）
+- 安装 SmilesPE 依赖，下载 `data/SPE_ChEMBL.txt` 预训练词表
+
+### SPE 结果
+- SPE 在 F1（0.4234）和 IoU（0.2779）上成为最优
+- SPE Precision 高（0.43）但 Recall 低（0.45）；Entropy Recall 高（0.69）但 Precision 低（0.26）
+- 两者互补：SPE 切分保守准确，Entropy 覆盖广泛
