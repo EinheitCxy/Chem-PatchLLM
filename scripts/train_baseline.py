@@ -66,7 +66,7 @@ def create_model_args(args):
         n_layers=args.n_layers,
         dim_token=args.dim // 2,
         max_length=args.max_seq_len,
-        max_seqlen=args.max_seq_len * args.batch_size,
+        max_seqlen=args.max_seq_len,
         # Patching
         patching_mode="byte" if is_byte_mode else "static",
         patch_size=1 if is_byte_mode else args.patch_size,

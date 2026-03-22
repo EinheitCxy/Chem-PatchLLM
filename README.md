@@ -13,7 +13,7 @@ Chem-PatchLLM/
 ├── src/
 │   ├── __init__.py
 │   ├── boundary_annotator.py   # SMILES 语法角色解析 + BRICS/官能团边界标注
-│   ├── patching_strategies.py  # Fixed/Syntax/Chemistry/BPE-delim/Entropy 分块策略
+│   ├── patching_strategies.py  # APE/SPE/BPE-delim 分块策略 + 评估指标
 │   ├── ngram_entropy.py        # Byte-level N-gram 条件熵模型
 │   └── smiles_dataloader.py    # SMILES → BLT Batch 数据加载器
 ├── scripts/

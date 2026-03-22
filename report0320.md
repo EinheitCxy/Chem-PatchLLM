@@ -128,7 +128,7 @@ Chem-PatchLLM/
 │   ├── visualize_boundaries.py # 边界可视化
 │   ├── train_baseline.py       # BLT 训练
 │   └── eval_baseline.py        # 评估 + entropy 分析
-├── tests/                      # 36 个测试全部通过
+├── tests/                      # 46 个测试全部通过
 │   ├── test_boundary_annotator.py  (19 tests)
 │   └── test_smiles_dataloader.py   (17 tests)
 └── outputs/                    # 11 个图表/统计文件

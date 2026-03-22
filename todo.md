@@ -5,10 +5,10 @@
 - [x] ZINC250K 数据下载 + canonical 化
 - [x] byte 频率分布 / bigram 热力图 / 条件熵分布
 - [x] 化学边界标注器（语法角色 + BRICS + 官能团）
-- [x] 分块策略（Fixed-4/8, Syntax, Chemistry, BPE-delim）+ 评估指标
+- [x] 分块策略（APE, SPE, BPE-delim）+ 评估指标
 - [x] N-gram entropy 模型 + entropy-driven 边界
 - [x] 可视化（边界对比图 + entropy profile）
-- **结论**: 条件熵分布高度不均匀，Entropy 策略 F1=0.375 最优，核心假设成立
+- **结论**: SPE F1=0.42 最优，Entropy F1=0.37 Recall 最高，两者互补
 
 ## Step 1: 建立语法层 Baseline 🔄
 - [x] 写 todo.md

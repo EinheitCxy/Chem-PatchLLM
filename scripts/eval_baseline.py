@@ -68,7 +68,6 @@ def compute_entropy_profile(model, smiles: str, device, patch_size=4, mode="stat
 
     # 构造单样本 batch
     x = np.array([tokens], dtype=np.int64)
-    y = np.roll(x, -1, axis=1)
 
     if mode == "static":
         # 对齐到 patch_size
@@ -76,12 +75,14 @@ def compute_entropy_profile(model, smiles: str, device, patch_size=4, mode="stat
         x_padded = np.full((1, padded_len), PAD_ID, dtype=np.int64)
         x_padded[0, :seq_len] = x[0]
         x = x_padded
-        y_padded = np.full((1, padded_len), PAD_ID, dtype=np.int64)
-        y_padded[0, : seq_len - 1] = tokens[1:]
-        y = y_padded
+        y = np.full((1, padded_len), PAD_ID, dtype=np.int64)
+        y[0, : seq_len - 1] = tokens[1:]
         n_patches = padded_len // patch_size
         patch_lengths = np.array([[patch_size] * n_patches], dtype=np.int64)
     else:
+        # byte mode: y 也用手动右移，与 build_batch 一致
+        y = np.full((1, seq_len), PAD_ID, dtype=np.int64)
+        y[0, : seq_len - 1] = tokens[1:]
         patch_lengths = np.array([[1] * seq_len], dtype=np.int64)
 
     x_t = torch.from_numpy(x).long().to(device)
