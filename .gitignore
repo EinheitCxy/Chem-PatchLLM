@@ -16,6 +16,7 @@ wheels/
 # Data & large outputs
 data/
 outputs/checkpoints/
+paper/
 
 # Temp files
 *.md
