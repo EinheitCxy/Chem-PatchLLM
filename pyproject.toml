@@ -5,11 +5,14 @@ description = "Dynamic chunking for chemical sequence modeling"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "PyYAML",
+    "einops",
     "rdkit",
     "pandas",
     "numpy",
     "matplotlib",
     "seaborn",
+    "torch",
     "tqdm",
     "pytest",
     "SmilesPE",
@@ -17,4 +20,3 @@ dependencies = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-collect_ignore_glob = [".venv/*"]

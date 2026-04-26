@@ -1,0 +1,19 @@
+experiment:
+  name: hnet_2stage_L
+
+model:
+  d_model: 64
+  backbone:
+    type: hnet
+    variant: hnet_1stage_L
+    arch_layout: ["m4", ["T1m4", ["T8"], "m4T1"], "m4"]
+    d_model: [64, 64, 96]
+    d_intermediate: [0, 128, 192]
+    attn_cfg:
+      num_heads: [4, 4, 6]
+      rotary_emb_dim: [16, 16, 24]
+      window_size: [1023, 1023, -1]
+
+output:
+  run_name: hnet_2stage_L
+  history_file: outputs/chem_patch_llm/hnet_2stage_L_history.json

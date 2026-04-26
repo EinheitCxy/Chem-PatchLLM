@@ -1,0 +1,19 @@
+experiment:
+  name: blt_1stage_XL
+
+model:
+  d_model: 96
+  backbone:
+    type: blt
+    variant: blt_1stage_L
+    d_model: 96
+    n_layers: 8
+    n_heads: 6
+    dim_feedforward: 384
+
+train:
+  batch_size: 24
+
+output:
+  run_name: blt_1stage_XL
+  history_file: outputs/chem_patch_llm/blt_1stage_XL_history.json

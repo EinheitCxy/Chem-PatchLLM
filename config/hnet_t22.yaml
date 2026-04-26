@@ -1,0 +1,12 @@
+experiment:
+  name: hnet_t22
+
+model:
+  backbone:
+    type: hnet
+    variant: hnet_1stage_L
+    arch_layout: ["m4", ["T22"], "m4"]
+
+output:
+  run_name: hnet_t22
+  history_file: outputs/chem_patch_llm/hnet_t22_history.json

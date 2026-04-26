@@ -1,0 +1,22 @@
+experiment:
+  name: hnet_1stage_XL
+
+model:
+  d_model: 96
+  backbone:
+    type: hnet
+    variant: hnet_1stage_L
+    arch_layout: ["m4", ["T10"], "m4"]
+    d_model: [96, 128]
+    d_intermediate: [0, 256]
+    attn_cfg:
+      num_heads: [6, 8]
+      rotary_emb_dim: [24, 32]
+      window_size: [1023, -1]
+
+train:
+  batch_size: 24
+
+output:
+  run_name: hnet_1stage_XL
+  history_file: outputs/chem_patch_llm/hnet_1stage_XL_history.json
