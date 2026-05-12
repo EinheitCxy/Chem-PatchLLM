@@ -22,3 +22,7 @@ paper/
 *.md
 *.pdf
 outputs/
+.pytest_cache/
+.claude/
+!README.md
+!CLAUDE.md
