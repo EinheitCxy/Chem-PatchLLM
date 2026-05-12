@@ -1,8 +1,9 @@
+# params: ~119.6M | forward: 67.0 MFLOPs/byte | train: 201.0 MFLOPs/byte
 experiment:
   name: hnet_1stage_L
 
 model:
-  d_model: 64
+  d_model: 256
   vocab_size: 256
   max_seq_len: 256
   boundary_threshold: 0.5
@@ -14,9 +15,9 @@ model:
     block_size: 256
   backbone:
     type: hnet
-    arch_layout: ["m4", ["T6"], "m4"]
-    d_model: [64, 96]
-    d_intermediate: [0, 192]
+    arch_layout: ["m4", ["T12"], "m4"]
+    d_model: [256, 768]
+    d_intermediate: [0, 3072]
     vocab_size: 256
     ssm_cfg:
       chunk_size: 256
@@ -24,8 +25,8 @@ model:
       d_state: 128
       expand: 2
     attn_cfg:
-      num_heads: [4, 6]
-      rotary_emb_dim: [16, 24]
+      num_heads: [4, 12]
+      rotary_emb_dim: [32, 64]
       window_size: [1023, -1]
     tie_embeddings: false
 
@@ -40,6 +41,7 @@ train:
   lb_coeff: 0.01
   seed: 42
   device: cuda
+  stop_flops: 1.20e+20
 
 data:
   path: data/zinc250k_canonical.txt
@@ -50,3 +52,10 @@ output:
   run_name: hnet_1stage_L
   checkpoint_dir: outputs/chem_patch_llm/checkpoints
   history_file: outputs/chem_patch_llm/hnet_1stage_L_history.json
+  train_flops_per_byte: 201.0
+
+wandb:
+  enabled: false
+  project: chem-patch-llm
+  entity: ""
+  tags: [hnet, 1stage, gpt2-small]

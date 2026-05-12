@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Research project investigating **dynamic chunking for chemical sequence modeling** (Chem-PatchLLM). The core question: can entropy-driven dynamic patching replace static BPE tokenization as a better structural unit for SMILES-based chemical language models?
 
-Currently: Step 0 (byte-level analysis) complete, Step 1 (BLT baseline) code ready pending remote GPU training. 46 tests passing.
+Currently: Step 0 complete, Step 1 (BLT baseline + entropy model) code ready. `ByteEntropyLM` and `EntropyPatcher` implemented. 46+ tests passing.
 
 ## Commands
 
@@ -37,7 +37,11 @@ Main technical line: **BLT** (Byte Latent Transformer) as primary backbone with 
 - `src/patching_strategies.py` — APE, SPE, BPE-delim, Chemistry-rule strategies + P/R/F1/IoU metrics
 - `src/ngram_entropy.py` — byte-level N-gram entropy model + entropy-driven boundary
 - `src/smiles_dataloader.py` — SMILES → BLT Batch format (byte encoding, patching, DataLoader)
-- `scripts/` — data prep, statistics, visualization, BLT training/eval
+- `src/entropy_model.py` — `ByteEntropyLM` (small causal Transformer) + `compute_smiles_entropy_profile`; shared tokenization contract for training and inference
+- `src/dynamic_patcher.py` — `EntropyPatcher`: wraps a trained `ByteEntropyLM` to convert entropy profiles → patch boundary masks via threshold
+- `scripts/train_entropy_model.py` — train `ByteEntropyLM` on SMILES corpus
+- `scripts/train_dynamic_blt.py` — train BLT with dynamic (entropy-driven) patching
+- `scripts/compare_patching.py` — compare APE/SPE/entropy/chemistry-rule boundary alignment metrics
 
 ### Reference codebases (sibling directories under `nyush/`)
 
