@@ -17,7 +17,7 @@ import torch.nn.functional as F
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.dynamic_blt import ChemPatchLLM
+from src.model import ChemPatchLLM
 from src.experiment_config import experiment_config_to_dict, load_experiment_config
 from src.smiles_dataloader import PAD_ID, load_smiles, smiles_to_bytes, train_val_split
 
@@ -171,6 +171,18 @@ def main():
     )
     print(f"Device: {device}")
 
+    # W&B init
+    wb = config.wandb
+    if wb.enabled:
+        import wandb
+        wandb.init(
+            project=wb.project,
+            entity=wb.entity or None,
+            name=config.output.run_name,
+            tags=wb.tags or None,
+            config=experiment_config_to_dict(config),
+        )
+
     smiles_path = _resolve_project_path(config.data.path)
     smiles_list = load_smiles(smiles_path)
     if config.data.max_samples > 0:
@@ -186,10 +198,20 @@ def main():
     param_count = sum(parameter.numel() for parameter in model.parameters())
     print(f"Params: {param_count:,} ({param_count / 1e6:.2f}M)")
 
-    total_steps = max(
-        (len(train_smiles) // max(config.train.batch_size, 1) + 1) * config.train.epochs,
-        1,
-    )
+    steps_per_epoch = max(len(train_smiles) // max(config.train.batch_size, 1), 1)
+    flops_per_byte_raw = config.output.train_flops_per_byte * 1e6
+    bytes_per_step = config.train.batch_size * config.model.max_seq_len
+    flos_per_epoch = flops_per_byte_raw * bytes_per_step * steps_per_epoch
+
+    # total_steps: use stop_flops budget if set, else fall back to epochs
+    stop_flops = config.train.stop_flops
+    if stop_flops > 0:
+        total_steps = max(int(stop_flops / (flops_per_byte_raw * bytes_per_step)), 1)
+        max_epochs = max(int(stop_flops / flos_per_epoch) + 1, 1)
+    else:
+        total_steps = max(steps_per_epoch * config.train.epochs, 1)
+        max_epochs = config.train.epochs
+
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=config.train.lr,
@@ -209,8 +231,9 @@ def main():
 
     history = {"train_loss": [], "val_bpc": [], "val_ppl": []}
     best_val_loss = float("inf")
+    total_flos = 0.0
 
-    for epoch in range(1, config.train.epochs + 1):
+    for epoch in range(1, max_epochs + 1):
         start_time = time.time()
         train_loss = train_one_epoch(
             model,
@@ -234,6 +257,22 @@ def main():
             f"val_bpc={val['bpc']:.4f} | val_ppl={val['ppl']:.2f}"
         )
 
+        if wb.enabled:
+            import wandb
+            flops_per_byte = config.output.train_flops_per_byte  # MFLOPs/byte
+            bytes_per_step = config.train.batch_size * config.model.max_seq_len
+            total_gflops = flops_per_byte * bytes_per_step / 1e3  # GFLOPs/step
+            wandb.log({
+                "epoch": epoch,
+                "train/loss": train_loss,
+                "val/loss": val["loss"],
+                "val/bpc": val["bpc"],
+                "val/ppl": val["ppl"],
+                "lr": scheduler.get_last_lr()[0],
+                "flops/step_gflops": total_gflops,
+                "total_flos": total_flos,
+            }, step=epoch)
+
         if val["loss"] < best_val_loss:
             best_val_loss = val["loss"]
             checkpoint_path = checkpoint_dir / f"{config.output.run_name}_best.pt"
@@ -247,8 +286,18 @@ def main():
                 checkpoint_path,
             )
             print(f"  -> checkpoint: {checkpoint_path}")
+            if wb.enabled:
+                wandb.save(str(checkpoint_path))
+
+        total_flos += flos_per_epoch
+        if stop_flops > 0 and total_flos >= stop_flops:
+            print(f"Reached stop_flops={stop_flops:.2e} at epoch {epoch}, stopping.")
+            break
 
     history_file.write_text(json.dumps(history, indent=2))
+    if wb.enabled:
+        import wandb
+        wandb.finish()
     print("Done.")
 
 

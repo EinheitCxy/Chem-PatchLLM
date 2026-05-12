@@ -1,11 +1,13 @@
+# params: ~119.6M | forward: 67.0 MFLOPs/byte | train: 201.0 MFLOPs/byte
 experiment:
   name: hnet_t22
 
 model:
+  d_model: 256
   backbone:
     type: hnet
     variant: hnet_1stage_L
-    arch_layout: ["m4", ["T22"], "m4"]
+    arch_layout: ["m4", ["T12"], "m4"]
 
 output:
   run_name: hnet_t22

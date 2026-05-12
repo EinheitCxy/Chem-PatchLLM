@@ -5,6 +5,7 @@ Chem-PatchLLM: routing + local chunk encoder + pluggable patch backbone.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -12,16 +13,10 @@ import torch.nn.functional as F
 
 from src.experiment_config import BLTBackboneConfig, HNetBackboneConfig, ModelConfig
 
-try:
-    from einops import rearrange, repeat
-except ModuleNotFoundError:  # pragma: no cover - optional fast path
-    rearrange = None
-    repeat = None
-
-try:
-    from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
-except ModuleNotFoundError:  # pragma: no cover - optional fast path
-    mamba_chunk_scan_combined = None
+from einops import rearrange, repeat
+from flash_attn import flash_attn_qkvpacked_func
+from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
+from mamba_ssm.modules.mamba2 import Mamba2
 
 
 class RoutingModule(nn.Module):
@@ -134,69 +129,460 @@ class BLTBackbone(nn.Module):
         return self.encoder(patch_vecs, src_key_padding_mask=~patch_mask)
 
 
-def _extract_innermost_layout(arch_layout):
-    current = arch_layout
-    while isinstance(current, list):
-        if len(current) == 1:
-            current = current[0]
-        elif len(current) == 3:
-            current = current[1]
-        else:
-            raise ValueError(f"Invalid HNet arch_layout: {arch_layout!r}")
-    if not isinstance(current, str):
-        raise ValueError(f"Invalid HNet innermost layout: {current!r}")
-    return current
+def _stage_value(value, stage_idx: int):
+    if isinstance(value, list):
+        return value[stage_idx]
+    return value
 
 
-def _parse_transformer_depth(layout: str) -> int:
+def _parse_hnet_layout(layout: str) -> list[str]:
     pieces = re.findall(r"([mMtT])(\d+)", layout)
     if not pieces:
         raise ValueError(f"Unable to parse HNet layout string: {layout}")
-
-    depth = 0
+    blocks: list[str] = []
     for block_type, count_str in pieces:
-        if block_type not in ("t", "T"):
-            raise ValueError(
-                "ChemPatchLLM HNet backbone only supports transformer innermost layouts"
+        blocks.extend([block_type] * int(count_str))
+    return blocks
+
+
+def _default_headdim(d_model: int) -> int:
+    for candidate in (32, 16, 8, 4, 2, 1):
+        if d_model % candidate == 0:
+            return candidate
+    return 1
+
+
+class _StraightThroughOnes(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor) -> torch.Tensor:
+        return torch.ones_like(x)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
+        return grad_output
+
+
+def _straight_through_ones(x: torch.Tensor) -> torch.Tensor:
+    return _StraightThroughOnes.apply(x)
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, d_model: int, d_intermediate: int):
+        super().__init__()
+        self.in_proj = nn.Linear(d_model, d_intermediate * 2)
+        self.out_proj = nn.Linear(d_intermediate, d_model)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        gate, value = self.in_proj(hidden_states).chunk(2, dim=-1)
+        return self.out_proj(F.silu(gate) * value)
+
+
+class HNetAttentionMixer(nn.Module):
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        window_size: int,
+        rotary_emb_dim: int,
+    ):
+        super().__init__()
+        if d_model % num_heads != 0:
+            raise ValueError("HNet attention requires d_model divisible by num_heads")
+        self.num_heads = num_heads
+        self.head_dim = d_model // num_heads
+        self.window_size = window_size
+        effective_rotary_dim = max(0, min(rotary_emb_dim, self.head_dim))
+        self.rotary_emb_dim = effective_rotary_dim - (effective_rotary_dim % 2)
+        self.qkv_proj = nn.Linear(d_model, d_model * 3)
+        self.out_proj = nn.Linear(d_model, d_model)
+
+    def _rotate_half(self, x: torch.Tensor) -> torch.Tensor:
+        x_even = x[..., ::2]
+        x_odd = x[..., 1::2]
+        return torch.stack((-x_odd, x_even), dim=-1).flatten(-2)
+
+    def _apply_rotary(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.rotary_emb_dim == 0:
+            return q, k
+
+        seq_len = q.size(-2)
+        device = q.device
+        inv_freq = 1.0 / (
+            10000
+            ** (
+                torch.arange(
+                    0,
+                    self.rotary_emb_dim,
+                    2,
+                    device=device,
+                    dtype=torch.float32,
+                )
+                / self.rotary_emb_dim
             )
-        depth += int(count_str)
-    return depth
+        )
+        positions = torch.arange(seq_len, device=device, dtype=torch.float32)
+        freqs = torch.outer(positions, inv_freq)
+        cos = freqs.cos().repeat_interleave(2, dim=-1).to(dtype=q.dtype)
+        sin = freqs.sin().repeat_interleave(2, dim=-1).to(dtype=q.dtype)
+        cos = cos.unsqueeze(0).unsqueeze(0)
+        sin = sin.unsqueeze(0).unsqueeze(0)
+
+        def rotate(x: torch.Tensor) -> torch.Tensor:
+            rotated = x[..., : self.rotary_emb_dim]
+            rotated = rotated * cos + self._rotate_half(rotated) * sin
+            return torch.cat((rotated, x[..., self.rotary_emb_dim :]), dim=-1)
+
+        return rotate(q), rotate(k)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        batch_size, seq_len, _ = hidden_states.shape
+        qkv = self.qkv_proj(hidden_states)
+        # reshape to (B, L, 3, H, D) for flash_attn
+        qkv = qkv.view(batch_size, seq_len, 3, self.num_heads, self.head_dim)
+
+        if self.rotary_emb_dim > 0:
+            q = qkv[:, :, 0].transpose(1, 2)  # (B, H, L, D)
+            k = qkv[:, :, 1].transpose(1, 2)
+            q, k = self._apply_rotary(q, k)
+            qkv[:, :, 0] = q.transpose(1, 2)
+            qkv[:, :, 1] = k.transpose(1, 2)
+
+        orig_dtype = hidden_states.dtype
+        qkv_fa = qkv.to(torch.bfloat16)
+        window = (self.window_size, -1) if self.window_size >= 0 else (-1, -1)
+        out = flash_attn_qkvpacked_func(
+            qkv_fa,
+            causal=True,
+            window_size=window,
+        ).to(orig_dtype)  # (B, L, H, D)
+
+        out = out.contiguous().view(batch_size, seq_len, -1)
+        out = self.out_proj(out)
+        if mask is not None:
+            out = out * mask.unsqueeze(-1).to(out.dtype)
+        return out
+
+
+class HNetSSMMixer(nn.Module):
+    def __init__(
+        self,
+        d_model: int,
+        d_state: int,
+        d_conv: int,
+        expand: int,
+    ):
+        super().__init__()
+        self.d_conv = d_conv
+        if Mamba2 is not None:
+            self.mixer = Mamba2(
+                d_model=d_model,
+                d_state=d_state,
+                d_conv=d_conv,
+                expand=expand,
+            )
+            self.fallback = None
+            return
+
+        inner_dim = max(d_model * expand, d_state)
+        self.mixer = None
+        self.in_proj = nn.Linear(d_model, inner_dim * 2)
+        self.depthwise = nn.Conv1d(
+            inner_dim,
+            inner_dim,
+            kernel_size=d_conv,
+            groups=inner_dim,
+            padding=0,
+        )
+        self.out_proj = nn.Linear(inner_dim, d_model)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.mixer is not None:
+            return self.mixer(hidden_states)
+
+        if mask is not None:
+            hidden_states = hidden_states * mask.unsqueeze(-1).to(hidden_states.dtype)
+        gate, value = self.in_proj(hidden_states).chunk(2, dim=-1)
+        hidden_states = F.silu(gate) * value
+        hidden_states = hidden_states.transpose(1, 2)
+        hidden_states = F.pad(hidden_states, (self.d_conv - 1, 0))
+        hidden_states = self.depthwise(hidden_states)
+        hidden_states = hidden_states.transpose(1, 2)
+        return self.out_proj(hidden_states)
+
+
+class HNetBlock(nn.Module):
+    def __init__(
+        self,
+        arch_type: str,
+        d_model: int,
+        d_intermediate: int,
+        num_heads: int,
+        window_size: int,
+        rotary_emb_dim: int,
+        ssm_cfg: dict[str, int],
+    ):
+        super().__init__()
+        self.arch_type = arch_type
+        self.uses_mlp = arch_type in ("T", "M")
+        self.norm1 = nn.LayerNorm(d_model)
+        if arch_type in ("t", "T"):
+            self.mixer = HNetAttentionMixer(
+                d_model,
+                num_heads,
+                window_size,
+                rotary_emb_dim,
+            )
+        elif arch_type in ("m", "M"):
+            self.mixer = HNetSSMMixer(
+                d_model=d_model,
+                d_state=ssm_cfg["d_state"],
+                d_conv=ssm_cfg["d_conv"],
+                expand=ssm_cfg["expand"],
+            )
+        else:
+            raise ValueError(f"Unsupported HNet block type: {arch_type}")
+
+        if self.uses_mlp:
+            self.norm2 = nn.LayerNorm(d_model)
+            self.mlp = SwiGLU(d_model, d_intermediate or d_model * 4)
+        else:
+            self.norm2 = None
+            self.mlp = None
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        residual = hidden_states
+        hidden_states = self.mixer(self.norm1(hidden_states), mask)
+        hidden_states = hidden_states + residual
+        if self.mlp is not None:
+            residual = hidden_states
+            hidden_states = self.mlp(self.norm2(hidden_states))
+            hidden_states = hidden_states + residual
+        if mask is not None:
+            hidden_states = hidden_states * mask.unsqueeze(-1).to(hidden_states.dtype)
+        return hidden_states
+
+
+class HNetIsotropic(nn.Module):
+    def __init__(self, config: HNetBackboneConfig, stage_idx: int, layout: str):
+        super().__init__()
+        stage_dim = config.d_model[stage_idx]
+        num_heads = _stage_value(config.attn_cfg.num_heads, stage_idx)
+        window_size = _stage_value(config.attn_cfg.window_size, stage_idx)
+        rotary_emb_dim = _stage_value(config.attn_cfg.rotary_emb_dim, stage_idx)
+        ssm_cfg = {
+            "d_state": _stage_value(config.ssm_cfg.d_state, stage_idx),
+            "d_conv": _stage_value(config.ssm_cfg.d_conv, stage_idx),
+            "expand": _stage_value(config.ssm_cfg.expand, stage_idx),
+        }
+        d_intermediate = config.d_intermediate[stage_idx]
+        self.blocks = nn.ModuleList(
+            [
+                HNetBlock(
+                    arch_type=arch_type,
+                    d_model=stage_dim,
+                    d_intermediate=d_intermediate,
+                    num_heads=num_heads,
+                    window_size=window_size,
+                    rotary_emb_dim=rotary_emb_dim,
+                    ssm_cfg=ssm_cfg,
+                )
+                for arch_type in _parse_hnet_layout(layout)
+            ]
+        )
+        self.final_norm = nn.LayerNorm(stage_dim)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        for block in self.blocks:
+            hidden_states = block(hidden_states, mask)
+        hidden_states = self.final_norm(hidden_states)
+        if mask is not None:
+            hidden_states = hidden_states * mask.unsqueeze(-1).to(hidden_states.dtype)
+        return hidden_states
+
+
+@dataclass
+class HNetRoutingOutput:
+    boundary_prob: torch.Tensor
+    boundary_mask: torch.Tensor
+    selected_probs: torch.Tensor
+
+
+class HNetRoutingModule(nn.Module):
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.routing = RoutingModule(d_model)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> HNetRoutingOutput:
+        boundary_prob = self.routing(hidden_states)
+        boundary_mask = (boundary_prob > 0.5) & mask
+        boundary_mask[:, 0] = mask[:, 0]
+        selected_probs = torch.where(boundary_mask, boundary_prob, 1.0 - boundary_prob)
+        selected_probs = selected_probs.unsqueeze(-1)
+        return HNetRoutingOutput(
+            boundary_prob=boundary_prob,
+            boundary_mask=boundary_mask,
+            selected_probs=selected_probs,
+        )
+
+
+class HNetChunkLayer(nn.Module):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        boundary_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        num_tokens = boundary_mask.sum(dim=-1)
+        next_len = int(num_tokens.max().item())
+        seq_len = hidden_states.shape[1]
+        device = hidden_states.device
+        token_idx = (
+            torch.arange(seq_len, device=device)[None, :] + (~boundary_mask).long() * seq_len
+        )
+        sorted_idx = torch.argsort(token_idx, dim=1)
+        compact = torch.gather(
+            hidden_states,
+            dim=1,
+            index=sorted_idx[:, :next_len, None].expand(-1, -1, hidden_states.shape[-1]),
+        )
+        compact_mask = torch.arange(next_len, device=device)[None, :] < num_tokens[:, None]
+        return compact, compact_mask
+
+
+class HNetStage(nn.Module):
+    def __init__(self, config: HNetBackboneConfig, stage_idx: int, layout):
+        super().__init__()
+        self.stage_idx = stage_idx
+        self.layout = layout
+        self.stage_dim = config.d_model[stage_idx]
+        self.is_innermost = len(layout) == 1
+
+        if stage_idx == 0:
+            self.input_proj = None
+            self.output_proj = None
+            self.pad_dimension = None
+        else:
+            prev_dim = config.d_model[stage_idx - 1]
+            if self.stage_dim > prev_dim:
+                self.pad_dimension = nn.Parameter(torch.zeros(self.stage_dim - prev_dim))
+                self.input_proj = None
+                self.output_proj = None
+            elif self.stage_dim < prev_dim:
+                self.input_proj = nn.Linear(prev_dim, self.stage_dim)
+                self.output_proj = nn.Linear(self.stage_dim, prev_dim)
+                self.pad_dimension = None
+            else:
+                self.input_proj = None
+                self.output_proj = None
+                self.pad_dimension = None
+
+        if self.is_innermost:
+            self.main_network = HNetIsotropic(config, stage_idx, layout[0])
+        else:
+            self.encoder = HNetIsotropic(config, stage_idx, layout[0])
+            self.routing_module = HNetRoutingModule(self.stage_dim)
+            self.chunk_layer = HNetChunkLayer()
+            self.main_network = HNetStage(config, stage_idx + 1, layout[1])
+            self.dechunk_layer = DeChunkLayer(
+                d_model=self.stage_dim,
+                headdim=_default_headdim(self.stage_dim),
+                block_size=_stage_value(config.ssm_cfg.chunk_size, stage_idx),
+            )
+            self.decoder = HNetIsotropic(config, stage_idx, layout[2])
+            self.residual_proj = nn.Linear(self.stage_dim, self.stage_dim, dtype=torch.float32)
+            nn.init.zeros_(self.residual_proj.weight)
+            nn.init.zeros_(self.residual_proj.bias)
+
+    def _adapt_input(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, int]:
+        original_dim = hidden_states.shape[-1]
+        if self.input_proj is not None:
+            return self.input_proj(hidden_states), original_dim
+        if self.pad_dimension is not None:
+            pad = self.pad_dimension.expand(hidden_states.shape[:-1] + (-1,))
+            return torch.cat((hidden_states, pad), dim=-1), original_dim
+        return hidden_states, original_dim
+
+    def _adapt_output(self, hidden_states: torch.Tensor, original_dim: int) -> torch.Tensor:
+        if self.output_proj is not None:
+            return self.output_proj(hidden_states)
+        if self.pad_dimension is not None:
+            return hidden_states[..., :original_dim]
+        return hidden_states
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> torch.Tensor:
+        hidden_states, original_dim = self._adapt_input(hidden_states)
+
+        if self.is_innermost:
+            hidden_states = self.main_network(hidden_states, mask)
+            return self._adapt_output(hidden_states, original_dim)
+
+        hidden_states = self.encoder(hidden_states, mask)
+        residual = self.residual_proj(
+            hidden_states.to(self.residual_proj.weight.dtype)
+        )
+        routing_output = self.routing_module(hidden_states, mask)
+        chunked_hidden, chunked_mask = self.chunk_layer(
+            hidden_states,
+            routing_output.boundary_mask,
+        )
+        chunked_hidden = self.main_network(chunked_hidden, chunked_mask)
+        hidden_states = self.dechunk_layer(
+            chunked_hidden,
+            routing_output.boundary_prob,
+            routing_output.boundary_mask,
+        )
+        hidden_states = (
+            hidden_states.to(residual.dtype)
+            * _straight_through_ones(routing_output.selected_probs).to(residual.dtype)
+            + residual
+        ).to(chunked_hidden.dtype)
+        hidden_states = self.decoder(hidden_states, mask)
+        hidden_states = hidden_states * mask.unsqueeze(-1).to(hidden_states.dtype)
+        return self._adapt_output(hidden_states, original_dim)
 
 
 class HNetBackboneAdapter(nn.Module):
     """
-    HNet-style patch backbone using the innermost arch_layout stage.
+    Recursive HNet-style patch backbone over the patch sequence.
     """
 
     def __init__(self, shell_dim: int, config: HNetBackboneConfig):
         super().__init__()
-        inner_dim = config.d_model[-1]
+        root_dim = config.d_model[0]
         self.input_proj = (
-            nn.Identity() if shell_dim == inner_dim else nn.Linear(shell_dim, inner_dim)
+            nn.Identity() if shell_dim == root_dim else nn.Linear(shell_dim, root_dim)
         )
         self.output_proj = (
-            nn.Identity() if shell_dim == inner_dim else nn.Linear(inner_dim, shell_dim)
+            nn.Identity() if shell_dim == root_dim else nn.Linear(root_dim, shell_dim)
         )
-        inner_layout = _extract_innermost_layout(config.arch_layout)
-        depth = _parse_transformer_depth(inner_layout)
-        n_heads = config.attn_cfg.num_heads[-1]
-        feedforward_dim = config.d_intermediate[-1] or inner_dim * 4
-        layer = nn.TransformerEncoderLayer(
-            d_model=inner_dim,
-            nhead=n_heads,
-            dim_feedforward=feedforward_dim,
-            dropout=0.0,
-            batch_first=True,
-            norm_first=True,
-        )
-        self.encoder = nn.TransformerEncoder(layer, num_layers=depth)
+        self.root_stage = HNetStage(config, stage_idx=0, layout=config.arch_layout)
 
     def forward(self, patch_vecs: torch.Tensor, patch_mask: torch.Tensor) -> torch.Tensor:
         hidden_states = self.input_proj(patch_vecs)
-        hidden_states = self.encoder(
-            hidden_states,
-            src_key_padding_mask=~patch_mask,
-        )
+        hidden_states = self.root_stage(hidden_states, patch_mask)
         return self.output_proj(hidden_states)
 
 
@@ -253,12 +639,7 @@ class DeChunkLayer(nn.Module):
             patch_idx.unsqueeze(-1).expand(-1, -1, self.d_model),
         )
 
-        if (
-            mamba_chunk_scan_combined is None
-            or rearrange is None
-            or repeat is None
-            or not patch_states.is_cuda
-        ):
+        if not patch_states.is_cuda:
             return self._fallback_scan(patch_states, boundary_prob)
 
         prob = boundary_prob.clamp(1e-4, 1 - 1e-4).float()

@@ -72,12 +72,6 @@ def spe_boundary_mask(smiles: str) -> list[bool]:
 
     return mask
 
-
-def chemistry_rule_boundary_mask(smiles: str) -> list[bool]:
-    """按化学规则（BRICS + 官能团）边界切分"""
-    return combined_chemistry_boundary_mask(smiles)
-
-
 # BPE 常见分隔符（SMILES 中的特殊字符）
 BPE_DELIM_CHARS = set("()[]=#/-\\+.%@")
 

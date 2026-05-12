@@ -162,91 +162,65 @@ def syntax_boundary_mask(smiles: str) -> list[bool]:
     return mask
 
 
+def _atom_spans_from_canonical(mol) -> tuple[str, list[TokenSpan]]:
+    """
+    返回 (canonical_smiles, atom_spans)。
+    atom_spans[i] 是 canonical SMILES 中第 i 个原子的字符位置。
+    MolToSmiles 写入 _smilesAtomOutputOrder 到 mol，使原子索引与
+    canonical SMILES 中的出现顺序对齐。
+    """
+    canonical = Chem.MolToSmiles(mol, canonical=True)
+    spans = parse_syntax_roles(canonical)
+    atom_spans = [
+        s for s in spans
+        if s.role in (SyntaxRole.ATOM_ORGANIC, SyntaxRole.ATOM_AROMATIC,
+                      SyntaxRole.BRACKET_OPEN)
+    ]
+    return canonical, atom_spans
+
+
 def brics_boundary_mask(smiles: str) -> list[bool]:
     """
     BRICS fragment 边界标注。
     在 BRICS 切割点对应的 SMILES 字符位置标记 True。
+    边界位置基于 canonical SMILES；返回 mask 长度与原始 smiles 一致。
     """
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return [False] * len(smiles)
 
-    # 获取 BRICS 切割键
     try:
-        bonds = BRICS.FindBRICSBonds(mol)
+        bonds = list(BRICS.FindBRICSBonds(mol))
     except Exception:
         return [False] * len(smiles)
 
-    # 收集切割键涉及的原子索引
-    cut_atoms = set()
-    for (a1, a2), _ in bonds:
-        cut_atoms.add(a1)
-        cut_atoms.add(a2)
-
-    if not cut_atoms:
+    if not bonds:
         return [False] * len(smiles)
 
-    # 将原子索引映射到 SMILES 字符位置
-    # 使用 RDKit 的 atom map
-    mask = [False] * len(smiles)
-    canonical = Chem.MolToSmiles(mol, canonical=True)
+    # cut_atoms 使用 mol 的原子索引
+    cut_atoms = {a for (a1, a2), _ in bonds for a in (a1, a2)}
 
-    # 重新解析以获取原子位置映射
-    mol2 = Chem.MolFromSmiles(canonical)
-    if mol2 is None:
-        return mask
-
-    # 如果输入已经是 canonical，直接用
-    if canonical == smiles:
-        for atom in mol2.GetAtoms():
-            if atom.GetIdx() in cut_atoms:
-                # 通过 GetPropsAsDict 获取 SMILES 中的位置不可靠
-                # 改用语法解析来定位原子
-                pass
-
-    # 用 BRICSDecompose 获取 fragment，再通过子结构匹配定位边界
-    try:
-        frags = BRICS.BRICSDecompose(mol)
-    except Exception:
-        return mask
-
-    if len(frags) <= 1:
-        return mask
-
-    # 使用 fragment 匹配来标注边界
-    # 简化策略：在 SMILES 中找到每个 fragment 的起始位置
-    # 但 fragment SMILES 包含 dummy atoms，不能直接匹配
-
-    # 最终策略：用 GetSubstructMatch 找到 fragment 原子，
-    # 然后在 SMILES 字符串中定位这些原子的起始字符位置
-    # 使用语法解析获取原子位置
-    spans = parse_syntax_roles(smiles)
-    atom_spans = []
-    for span in spans:
-        if span.role in (SyntaxRole.ATOM_ORGANIC, SyntaxRole.ATOM_AROMATIC,
-                         SyntaxRole.BRACKET_OPEN):
-            atom_spans.append(span)
-
-    # atom_spans[i] 对应 mol 中第 i 个原子的 SMILES 起始位置
-    # 注意：canonical SMILES 的原子顺序和 mol 的原子索引可能不一致
-    # 需要通过重新解析获取映射
-    mol_reparse = Chem.MolFromSmiles(smiles)
-    if mol_reparse is None:
-        return mask
-
-    # 使用 RDKit 的 output order
+    # MolToSmiles 将 _smilesAtomOutputOrder 写入 mol，
+    # output_order[i] = mol 中第 i 个 canonical 原子的索引
+    canonical, atom_spans = _atom_spans_from_canonical(mol)
     output_order = list(
-        mol_reparse.GetPropsAsDict().get("_smilesAtomOutputOrder", range(mol_reparse.GetNumAtoms()))
+        mol.GetPropsAsDict().get("_smilesAtomOutputOrder", range(mol.GetNumAtoms()))
     )
 
-    # 如果 output_order 可用，atom_spans[i] 对应 output_order[i] 号原子
+    mask = [False] * len(canonical)
     for i, atom_idx in enumerate(output_order):
         if atom_idx in cut_atoms and i < len(atom_spans):
             pos = atom_spans[i].start
             if pos < len(mask):
                 mask[pos] = True
 
-    return mask
+    # 返回与原始 smiles 等长的 mask（canonical 可能与原始等长也可能不等）
+    # 调用方应使用 canonical SMILES；此处截断/填充保持接口兼容
+    result = [False] * len(smiles)
+    for i, v in enumerate(mask):
+        if i < len(result):
+            result[i] = v
+    return result
 
 
 # 常见官能团 SMARTS 定义
@@ -296,30 +270,24 @@ def functional_group_boundary_mask(smiles: str, smarts_dict: dict | None = None)
     if not fg_start_atoms:
         return [False] * len(smiles)
 
-    # 映射原子索引到 SMILES 字符位置
-    mask = [False] * len(smiles)
-    spans = parse_syntax_roles(smiles)
-    atom_spans = []
-    for span in spans:
-        if span.role in (SyntaxRole.ATOM_ORGANIC, SyntaxRole.ATOM_AROMATIC,
-                         SyntaxRole.BRACKET_OPEN):
-            atom_spans.append(span)
-
-    mol_reparse = Chem.MolFromSmiles(smiles)
-    if mol_reparse is None:
-        return mask
-
+    # MolToSmiles 写入 _smilesAtomOutputOrder 到 mol（同一对象，索引一致）
+    canonical, atom_spans = _atom_spans_from_canonical(mol)
     output_order = list(
-        mol_reparse.GetPropsAsDict().get("_smilesAtomOutputOrder", range(mol_reparse.GetNumAtoms()))
+        mol.GetPropsAsDict().get("_smilesAtomOutputOrder", range(mol.GetNumAtoms()))
     )
 
+    mask = [False] * len(canonical)
     for i, atom_idx in enumerate(output_order):
         if atom_idx in fg_start_atoms and i < len(atom_spans):
             pos = atom_spans[i].start
             if pos < len(mask):
                 mask[pos] = True
 
-    return mask
+    result = [False] * len(smiles)
+    for i, v in enumerate(mask):
+        if i < len(result):
+            result[i] = v
+    return result
 
 
 def combined_chemistry_boundary_mask(smiles: str) -> list[bool]:

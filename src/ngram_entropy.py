@@ -98,29 +98,6 @@ class ByteNgramModel:
 
         return mask
 
-    def adaptive_entropy_boundary_mask(
-        self,
-        smiles: str,
-        target_patch_size: float = 4.5,
-    ) -> list[bool]:
-        """
-        自适应 entropy 边界：选择 top-k 高熵位置作为边界。
-        k = len(smiles) / target_patch_size，复用 BLT 的 topk 策略。
-        """
-        entropies = self.entropy_profile(smiles)
-        n = len(entropies)
-        if n == 0:
-            return []
-
-        k = max(1, round(n / target_patch_size))
-        # 选择 top-k 高熵位置
-        indices = sorted(range(n), key=lambda i: entropies[i], reverse=True)[:k]
-        mask = [False] * n
-        mask[0] = True
-        for idx in indices:
-            mask[idx] = True
-        return mask
-
     def get_stats(self) -> dict:
         """返回模型统计信息"""
         total_contexts = len(self.counts)

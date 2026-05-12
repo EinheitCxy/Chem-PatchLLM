@@ -88,6 +88,7 @@ class TrainConfig:
     lb_coeff: float = 0.01
     seed: int = 42
     device: str = "cuda"
+    stop_flops: float = 0.0  # stop training when total_flops >= stop_flops (0 = disabled)
 
 
 @dataclass
@@ -98,10 +99,19 @@ class DataConfig:
 
 
 @dataclass
+class WandbConfig:
+    enabled: bool = False
+    project: str = "chem-patch-llm"
+    entity: str = ""
+    tags: list[str] = field(default_factory=list)
+
+
+@dataclass
 class OutputConfig:
     run_name: str = "chem_patch_llm"
     checkpoint_dir: str = "outputs/chem_patch_llm/checkpoints"
     history_file: str = "outputs/chem_patch_llm/history.json"
+    train_flops_per_byte: float = 0.0  # MFLOPs/byte, from config comment
 
 
 @dataclass
@@ -116,6 +126,7 @@ class ExperimentConfig:
     train: TrainConfig = field(default_factory=TrainConfig)
     data: DataConfig = field(default_factory=DataConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
+    wandb: WandbConfig = field(default_factory=WandbConfig)
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -172,6 +183,13 @@ def _stage_count(arch_layout: Any) -> int:
     raise ValueError(f"Invalid HNet arch_layout: {arch_layout!r}")
 
 
+def _validate_stage_value(name: str, value: Any, n_stages: int) -> None:
+    if isinstance(value, list) and len(value) != n_stages:
+        raise ValueError(
+            f"HNet backbone {name} length must match arch_layout stages"
+        )
+
+
 def _parse_backbone_config(raw: dict[str, Any]) -> BackboneConfig:
     backbone_type = raw.get("type")
     if backbone_type == "blt":
@@ -209,10 +227,21 @@ def _parse_backbone_config(raw: dict[str, Any]) -> BackboneConfig:
             raise ValueError(
                 "HNet backbone d_intermediate length must match arch_layout stages"
             )
-        if len(config.attn_cfg.num_heads) != n_stages:
-            raise ValueError(
-                "HNet backbone attn_cfg.num_heads length must match arch_layout stages"
-            )
+        _validate_stage_value("attn_cfg.num_heads", config.attn_cfg.num_heads, n_stages)
+        _validate_stage_value(
+            "attn_cfg.rotary_emb_dim",
+            config.attn_cfg.rotary_emb_dim,
+            n_stages,
+        )
+        _validate_stage_value(
+            "attn_cfg.window_size",
+            config.attn_cfg.window_size,
+            n_stages,
+        )
+        _validate_stage_value("ssm_cfg.chunk_size", config.ssm_cfg.chunk_size, n_stages)
+        _validate_stage_value("ssm_cfg.d_conv", config.ssm_cfg.d_conv, n_stages)
+        _validate_stage_value("ssm_cfg.d_state", config.ssm_cfg.d_state, n_stages)
+        _validate_stage_value("ssm_cfg.expand", config.ssm_cfg.expand, n_stages)
         return config
 
     raise ValueError(f"Unsupported backbone type: {backbone_type}")
@@ -255,6 +284,7 @@ def load_experiment_config(path: str | Path) -> ExperimentConfig:
         train=TrainConfig(**raw.get("train", {})),
         data=DataConfig(**raw.get("data", {})),
         output=OutputConfig(**raw.get("output", {})),
+        wandb=WandbConfig(**raw.get("wandb", {})),
     )
     return config
 
