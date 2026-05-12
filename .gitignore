@@ -21,3 +21,4 @@ paper/
 # Temp files
 *.md
 *.pdf
+outputs/
