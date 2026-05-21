@@ -68,7 +68,7 @@ def main():
     model.eval()
     print(f"Loaded checkpoint (epoch {ckpt.get('epoch', '?')}, val_bpc={ckpt.get('val_bpc', '?')})")
 
-    prompt_bytes = smiles_to_bytes(args.prompt) if args.prompt else [BOS_ID]
+    prompt_bytes = [BOS_ID] + list(args.prompt.encode("utf-8")) if args.prompt else [BOS_ID]
 
     for i in range(args.n):
         tokens = generate(model, prompt_bytes, args.max_new_tokens, args.temperature, device)

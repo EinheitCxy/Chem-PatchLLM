@@ -89,6 +89,7 @@ class TrainConfig:
     seed: int = 42
     device: str = "cuda"
     stop_flops: float = 0.0  # stop training when total_flops >= stop_flops (0 = disabled)
+    eval_interval: int = 1000  # evaluate every N steps
 
 
 @dataclass

@@ -79,7 +79,7 @@ def compute_lm_loss(logits, targets, mask):
     return (loss * flat_mask).sum() / (flat_mask.sum() + 1e-6)
 
 
-def train_one_epoch(model, smiles, config, optimizer, scheduler, device, epoch):
+def train_one_epoch(model, smiles, config, optimizer, scheduler, device, shuffle_seed):
     model.train()
     total_loss = 0.0
     total_tokens = 0.0
@@ -88,8 +88,7 @@ def train_one_epoch(model, smiles, config, optimizer, scheduler, device, epoch):
         smiles,
         config.train.batch_size,
         shuffle=True,
-        seed=config.train.seed + epoch,
-    ):
+        seed=shuffle_seed,    ):
         batch = collate(batch_smiles, config.model.max_seq_len, device)
         if batch is None:
             continue
@@ -118,8 +117,7 @@ def train_one_epoch(model, smiles, config, optimizer, scheduler, device, epoch):
         token_count = mask.sum().item()
         total_loss += lm_loss.item() * token_count
         total_tokens += token_count
-
-    return total_loss / (total_tokens + 1e-6)
+        yield lm_loss.item(), token_count
 
 
 @torch.no_grad()
@@ -162,6 +160,7 @@ def _resolve_project_path(raw_path: str) -> Path:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--resume", type=Path, default=None, help="Absolute path to checkpoint to resume from")
     args = parser.parse_args()
 
     # DDP setup
@@ -196,13 +195,14 @@ def main():
 
     smiles_path = _resolve_project_path(config.data.path)
     smiles_list = load_smiles(smiles_path)
-    if config.data.max_samples > 0:
-        smiles_list = smiles_list[: config.data.max_samples]
     train_smiles, val_smiles = train_val_split(
         smiles_list,
         val_ratio=config.data.val_ratio,
         seed=config.train.seed,
     )
+    if config.data.max_samples > 0:
+        # truncate after split to preserve val set representativeness
+        train_smiles = train_smiles[: config.data.max_samples]
     if is_main:
         print(f"Train: {len(train_smiles)}, Val: {len(val_smiles)}")
 
@@ -214,18 +214,16 @@ def main():
     if is_main:
         print(f"Params: {param_count:,} ({param_count / 1e6:.2f}M)")
 
-    steps_per_epoch = max(len(train_smiles) // max(config.train.batch_size, 1), 1)
     flops_per_byte_raw = config.output.train_flops_per_byte * 1e6
     bytes_per_step = config.train.batch_size * config.model.max_seq_len
-    flos_per_epoch = flops_per_byte_raw * bytes_per_step * steps_per_epoch
+    steps_per_epoch = max(len(train_smiles) // max(config.train.batch_size, 1), 1)
 
-    # total_steps: use stop_flops budget if set, else fall back to epochs
     stop_flops = config.train.stop_flops
     if stop_flops > 0:
         total_steps = max(int(stop_flops / (flops_per_byte_raw * bytes_per_step)), 1)
-        max_epochs = max(int(stop_flops / flos_per_epoch) + 1, 1)
+        max_epochs = max(total_steps // steps_per_epoch + 1, 1)
     else:
-        total_steps = max(steps_per_epoch * config.train.epochs, 1)
+        total_steps = steps_per_epoch * config.train.epochs
         max_epochs = config.train.epochs
 
     optimizer = torch.optim.AdamW(
@@ -245,80 +243,111 @@ def main():
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     history_file.parent.mkdir(parents=True, exist_ok=True)
 
-    history = {"train_loss": [], "val_bpc": [], "val_ppl": []}
+    history = {"step": [], "train_loss": [], "val_bpc": [], "val_ppl": []}
     best_val_loss = float("inf")
     total_flos = 0.0
+    global_step = 0
+    window_loss, window_tokens = 0.0, 0.0
+    eval_interval = config.train.eval_interval
+    world_size = dist.get_world_size() if ddp else 1
+    theoretical_peak = float(os.environ.get("GPU_PEAK_FLOPS", 312e12))
+
+    # Resume from checkpoint
+    if args.resume is not None:
+        ckpt = torch.load(args.resume, map_location=device, weights_only=True)
+        raw_model.load_state_dict(ckpt["model_state_dict"])
+        global_step = ckpt.get("step", 0)
+        best_val_loss = ckpt.get("val_loss", float("inf"))
+        if "optimizer_state_dict" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        if "scheduler_state_dict" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+        if is_main:
+            print(f"Resumed from {args.resume} at step {global_step}")
 
     for epoch in range(1, max_epochs + 1):
-        start_time = time.time()
-        train_loss = train_one_epoch(
-            model,
-            train_smiles,
-            config,
-            optimizer,
-            scheduler,
-            device,
-            epoch,
-        )
-        val = evaluate(model, val_smiles, config, device)
-        elapsed = time.time() - start_time
+        for step_loss, step_tokens in train_one_epoch(
+            model, train_smiles, config, optimizer, scheduler, device,
+            shuffle_seed=config.train.seed + global_step,
+        ):
+            global_step += 1
+            window_loss += step_loss * step_tokens
+            window_tokens += step_tokens
+            total_flos += config.output.train_flops_per_byte * 1e6 * step_tokens
 
-        history["train_loss"].append(train_loss)
-        history["val_bpc"].append(val["bpc"])
-        history["val_ppl"].append(val["ppl"])
+            if global_step % eval_interval != 0:
+                continue
 
-        if is_main:
-            print(
-                f"Epoch {epoch}/{max_epochs} ({elapsed:.0f}s) | "
-                f"train_loss={train_loss:.4f} | "
-                f"val_bpc={val['bpc']:.4f} | val_ppl={val['ppl']:.2f}"
-            )
+            train_loss = window_loss / max(window_tokens, 1)
+            window_loss, window_tokens = 0.0, 0.0
 
-        if is_main and wb.enabled:
-            import wandb
-            world_size = dist.get_world_size() if ddp else 1
-            tokens_per_sec = (config.train.batch_size * config.model.max_seq_len * world_size) / max(elapsed, 1e-6)
-            peak_flops = config.output.train_flops_per_byte * 1e6  # FLOPs/byte
-            gpu_flops_per_sec = peak_flops * tokens_per_sec
-            # MFU: model FLOPs utilization = actual / theoretical peak (A100=312e12)
-            theoretical_peak = float(os.environ.get("GPU_PEAK_FLOPS", 312e12))
-            mfu = gpu_flops_per_sec / theoretical_peak * world_size
-            wandb.log({
-                "epoch": epoch,
-                "train/loss": train_loss,
-                "val/loss": val["loss"],
-                "val/bpc": val["bpc"],
-                "val/ppl": val["ppl"],
-                "lr": scheduler.get_last_lr()[0],
-                "throughput/tokens_per_sec": tokens_per_sec,
-                "throughput/mfu": mfu,
-                "flops/epoch_gflops": flos_per_epoch / 1e9,
-                "flops/total_gflops": total_flos / 1e9,
-                "train/epoch_time_s": elapsed,
-            }, step=epoch)
-
-        if is_main and val["loss"] < best_val_loss:
-            best_val_loss = val["loss"]
-            checkpoint_path = checkpoint_dir / f"{config.output.run_name}_best.pt"
-            torch.save(
-                {
-                    "epoch": epoch,
-                    "model_state_dict": raw_model.state_dict(),
-                    "val_bpc": val["bpc"],
-                    "config": experiment_config_to_dict(config),
-                },
-                checkpoint_path,
-            )
-            print(f"  -> checkpoint: {checkpoint_path}")
-            if wb.enabled:
-                import wandb
-                wandb.save(str(checkpoint_path))
-
-        total_flos += flos_per_epoch
-        if stop_flops > 0 and total_flos >= stop_flops:
+            t0 = time.time()
+            # DDP: only rank-0 runs eval, then broadcast val loss
             if is_main:
-                print(f"Reached stop_flops={stop_flops:.2e} at epoch {epoch}, stopping.")
-            break
+                val = evaluate(model, val_smiles, config, device)
+                val_loss_tensor = torch.tensor(val["loss"], device=device)
+            else:
+                val_loss_tensor = torch.tensor(0.0, device=device)
+            if ddp:
+                dist.broadcast(val_loss_tensor, src=0)
+            if not is_main:
+                loss_v = val_loss_tensor.item()
+                val = {"loss": loss_v, "bpc": loss_v / math.log(2), "ppl": math.exp(min(loss_v, 20))}
+            elapsed = time.time() - t0
+
+            history["step"].append(global_step)
+            history["train_loss"].append(train_loss)
+            history["val_bpc"].append(val["bpc"])
+            history["val_ppl"].append(val["ppl"])
+
+            if is_main:
+                print(
+                    f"step {global_step} | train_loss={train_loss:.4f} | "
+                    f"val_bpc={val['bpc']:.4f} | val_ppl={val['ppl']:.2f}"
+                )
+
+            if is_main and wb.enabled:
+                import wandb
+                tokens_per_sec = config.train.batch_size * config.model.max_seq_len * world_size / max(elapsed, 1e-6)
+                mfu = config.output.train_flops_per_byte * 1e6 * tokens_per_sec / theoretical_peak
+                wandb.log({
+                    "train/loss": train_loss,
+                    "val/loss": val["loss"],
+                    "val/bpc": val["bpc"],
+                    "val/ppl": val["ppl"],
+                    "lr": scheduler.get_last_lr()[0],
+                    "throughput/tokens_per_sec": tokens_per_sec,
+                    "throughput/mfu": mfu,
+                    "flops/total_gflops": total_flos / 1e9,
+                }, step=global_step)
+
+            if is_main and val["loss"] < best_val_loss:
+                best_val_loss = val["loss"]
+                checkpoint_path = checkpoint_dir / f"{config.output.run_name}_best.pt"
+                torch.save(
+                    {
+                        "step": global_step,
+                        "model_state_dict": raw_model.state_dict(),
+                        "optimizer_state_dict": optimizer.state_dict(),
+                        "scheduler_state_dict": scheduler.state_dict(),
+                        "val_loss": val["loss"],
+                        "val_bpc": val["bpc"],
+                        "config": experiment_config_to_dict(config),
+                    },
+                    checkpoint_path,
+                )
+                print(f"  -> checkpoint: {checkpoint_path}")
+                if wb.enabled:
+                    import wandb
+                    wandb.save(str(checkpoint_path))
+
+            if stop_flops > 0 and total_flos >= stop_flops:
+                if is_main:
+                    print(f"Reached stop_flops={stop_flops:.2e} at step {global_step}, stopping.")
+                break
+        else:
+            continue
+        break
 
     if is_main:
         history_file.write_text(json.dumps(history, indent=2))
