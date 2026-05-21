@@ -14,8 +14,31 @@ def smiles_to_bytes(smiles: str) -> list[int]:
 
 
 def load_smiles(path: str | Path) -> list[str]:
+    """Load plain SMILES (one per line) or SMILES-GPT CSV (moltxt column)."""
+    path = Path(path)
+    with open(path) as f:
+        first = f.readline().strip()
+    if first == "moltxt":
+        return load_smiles_gpt_csv(path)
     with open(path) as f:
         return [line.strip() for line in f if line.strip()]
+
+
+def load_smiles_gpt_csv(path: str | Path) -> list[str]:
+    """Parse SMILES-GPT CSV: return full moltxt text (strip <|endoftext|>)."""
+    results = []
+    with open(path) as f:
+        next(f)  # skip header
+        for line in f:
+            text = line.strip().replace("<|endoftext|>", "")
+            if text:
+                results.append(text)
+    return results
+
+
+def text_to_bytes(text: str) -> list[int]:
+    """Raw UTF-8 bytes, no BOS/EOS (moltxt already has <END> terminator)."""
+    return list(text.encode("utf-8"))
 
 
 def train_val_split(

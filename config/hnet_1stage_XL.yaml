@@ -5,7 +5,7 @@ experiment:
 model:
   d_model: 256
   vocab_size: 256
-  max_seq_len: 256
+  max_seq_len: 512
   boundary_threshold: 0.5
   local_encoder:
     n_heads: 4
@@ -54,7 +54,7 @@ output:
   train_flops_per_byte: 534.0
 
 wandb:
-  enabled: false
+  enabled: true
   project: chem-patch-llm
   entity: ""
   tags: [hnet, 1stage, gpt2-medium]

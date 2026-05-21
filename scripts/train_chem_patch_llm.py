@@ -11,37 +11,37 @@ import sys
 import time
 from pathlib import Path
 
+import os
+
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.model import ChemPatchLLM
 from src.experiment_config import experiment_config_to_dict, load_experiment_config
-from src.smiles_dataloader import PAD_ID, load_smiles, smiles_to_bytes, train_val_split
+from src.smiles_dataloader import load_smiles, text_to_bytes, train_val_split
 
 
 def collate(smiles_list: list[str], max_seq_len: int, device: torch.device):
-    seqs = [smiles_to_bytes(s)[: max_seq_len + 1] for s in smiles_list]
-    seqs = [seq for seq in seqs if len(seq) >= 2]
-    if not seqs:
+    # Pack: concatenate all texts into one stream, slice into fixed-length chunks
+    stream = []
+    for s in smiles_list:
+        stream.extend(text_to_bytes(s))
+    # need at least one full chunk of (max_seq_len + 1) for x/y shift
+    if len(stream) < max_seq_len + 1:
         return None
-
-    max_len = max(len(seq) for seq in seqs)
-    batch_x = []
-    batch_y = []
-    batch_mask = []
-    for seq in seqs:
-        pad_len = max_len - len(seq)
-        batch_x.append(seq[:-1] + [PAD_ID] * (pad_len + 1))
-        batch_y.append(seq[1:] + [PAD_ID] * (pad_len + 1))
-        batch_mask.append([1.0] * (len(seq) - 1) + [0.0] * (pad_len + 1))
-
-    x = torch.tensor(batch_x, dtype=torch.long, device=device)
-    y = torch.tensor(batch_y, dtype=torch.long, device=device)
-    mask = torch.tensor(batch_mask, dtype=torch.float32, device=device)
-    return x, y, mask, x.eq(PAD_ID)
+    # trim to multiple of max_seq_len
+    n_chunks = (len(stream) - 1) // max_seq_len
+    stream = stream[: n_chunks * max_seq_len + 1]
+    t = torch.tensor(stream, dtype=torch.long, device=device)
+    x = t[:-1].view(n_chunks, max_seq_len)
+    y = t[1:].view(n_chunks, max_seq_len)
+    mask = torch.ones(n_chunks, max_seq_len, dtype=torch.float32, device=device)
+    return x, y, mask, torch.zeros(n_chunks, max_seq_len, dtype=torch.bool, device=device)
 
 
 def make_batches(smiles_list: list[str], batch_size: int, shuffle: bool, seed: int):
@@ -164,16 +164,27 @@ def main():
     parser.add_argument("--config", required=True, type=Path)
     args = parser.parse_args()
 
-    config = load_experiment_config(args.config)
-    torch.manual_seed(config.train.seed)
-    device = torch.device(
-        config.train.device if torch.cuda.is_available() else "cpu"
-    )
-    print(f"Device: {device}")
+    # DDP setup
+    ddp = "RANK" in os.environ
+    if ddp:
+        dist.init_process_group("nccl")
+        rank = dist.get_rank()
+        local_rank = int(os.environ["LOCAL_RANK"])
+        device = torch.device(f"cuda:{local_rank}")
+        torch.cuda.set_device(device)
+    else:
+        rank = 0
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    is_main = rank == 0
 
-    # W&B init
+    config = load_experiment_config(args.config)
+    torch.manual_seed(config.train.seed + rank)
+    if is_main:
+        print(f"Device: {device}, world_size: {dist.get_world_size() if ddp else 1}")
+
+    # W&B init (rank-0 only, enabled by default)
     wb = config.wandb
-    if wb.enabled:
+    if is_main and wb.enabled:
         import wandb
         wandb.init(
             project=wb.project,
@@ -192,11 +203,16 @@ def main():
         val_ratio=config.data.val_ratio,
         seed=config.train.seed,
     )
-    print(f"Train: {len(train_smiles)}, Val: {len(val_smiles)}")
+    if is_main:
+        print(f"Train: {len(train_smiles)}, Val: {len(val_smiles)}")
 
     model = ChemPatchLLM(config.model).to(device)
-    param_count = sum(parameter.numel() for parameter in model.parameters())
-    print(f"Params: {param_count:,} ({param_count / 1e6:.2f}M)")
+    if ddp:
+        model = DDP(model, device_ids=[local_rank])
+    raw_model = model.module if ddp else model
+    param_count = sum(p.numel() for p in raw_model.parameters())
+    if is_main:
+        print(f"Params: {param_count:,} ({param_count / 1e6:.2f}M)")
 
     steps_per_epoch = max(len(train_smiles) // max(config.train.batch_size, 1), 1)
     flops_per_byte_raw = config.output.train_flops_per_byte * 1e6
@@ -251,17 +267,22 @@ def main():
         history["val_bpc"].append(val["bpc"])
         history["val_ppl"].append(val["ppl"])
 
-        print(
-            f"Epoch {epoch}/{config.train.epochs} ({elapsed:.0f}s) | "
-            f"train_loss={train_loss:.4f} | "
-            f"val_bpc={val['bpc']:.4f} | val_ppl={val['ppl']:.2f}"
-        )
+        if is_main:
+            print(
+                f"Epoch {epoch}/{max_epochs} ({elapsed:.0f}s) | "
+                f"train_loss={train_loss:.4f} | "
+                f"val_bpc={val['bpc']:.4f} | val_ppl={val['ppl']:.2f}"
+            )
 
-        if wb.enabled:
+        if is_main and wb.enabled:
             import wandb
-            flops_per_byte = config.output.train_flops_per_byte  # MFLOPs/byte
-            bytes_per_step = config.train.batch_size * config.model.max_seq_len
-            total_gflops = flops_per_byte * bytes_per_step / 1e3  # GFLOPs/step
+            world_size = dist.get_world_size() if ddp else 1
+            tokens_per_sec = (config.train.batch_size * config.model.max_seq_len * world_size) / max(elapsed, 1e-6)
+            peak_flops = config.output.train_flops_per_byte * 1e6  # FLOPs/byte
+            gpu_flops_per_sec = peak_flops * tokens_per_sec
+            # MFU: model FLOPs utilization = actual / theoretical peak (A100=312e12)
+            theoretical_peak = float(os.environ.get("GPU_PEAK_FLOPS", 312e12))
+            mfu = gpu_flops_per_sec / theoretical_peak * world_size
             wandb.log({
                 "epoch": epoch,
                 "train/loss": train_loss,
@@ -269,17 +290,20 @@ def main():
                 "val/bpc": val["bpc"],
                 "val/ppl": val["ppl"],
                 "lr": scheduler.get_last_lr()[0],
-                "flops/step_gflops": total_gflops,
-                "total_flos": total_flos,
+                "throughput/tokens_per_sec": tokens_per_sec,
+                "throughput/mfu": mfu,
+                "flops/epoch_gflops": flos_per_epoch / 1e9,
+                "flops/total_gflops": total_flos / 1e9,
+                "train/epoch_time_s": elapsed,
             }, step=epoch)
 
-        if val["loss"] < best_val_loss:
+        if is_main and val["loss"] < best_val_loss:
             best_val_loss = val["loss"]
             checkpoint_path = checkpoint_dir / f"{config.output.run_name}_best.pt"
             torch.save(
                 {
                     "epoch": epoch,
-                    "model_state_dict": model.state_dict(),
+                    "model_state_dict": raw_model.state_dict(),
                     "val_bpc": val["bpc"],
                     "config": experiment_config_to_dict(config),
                 },
@@ -287,18 +311,23 @@ def main():
             )
             print(f"  -> checkpoint: {checkpoint_path}")
             if wb.enabled:
+                import wandb
                 wandb.save(str(checkpoint_path))
 
         total_flos += flos_per_epoch
         if stop_flops > 0 and total_flos >= stop_flops:
-            print(f"Reached stop_flops={stop_flops:.2e} at epoch {epoch}, stopping.")
+            if is_main:
+                print(f"Reached stop_flops={stop_flops:.2e} at epoch {epoch}, stopping.")
             break
 
-    history_file.write_text(json.dumps(history, indent=2))
-    if wb.enabled:
-        import wandb
-        wandb.finish()
-    print("Done.")
+    if is_main:
+        history_file.write_text(json.dumps(history, indent=2))
+        if wb.enabled:
+            import wandb
+            wandb.finish()
+        print("Done.")
+    if ddp:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
