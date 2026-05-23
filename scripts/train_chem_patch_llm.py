@@ -79,7 +79,7 @@ def compute_lm_loss(logits, targets, mask):
     return (loss * flat_mask).sum() / (flat_mask.sum() + 1e-6)
 
 
-def train_one_epoch(model, smiles, config, optimizer, scheduler, device, shuffle_seed):
+def train_one_epoch(model, smiles, config, optimizer, scheduler, device, shuffle_seed, boundary_threshold):
     model.train()
     total_loss = 0.0
     total_tokens = 0.0
@@ -100,7 +100,7 @@ def train_one_epoch(model, smiles, config, optimizer, scheduler, device, shuffle
             return_boundary_prob=True,
         )
         lm_loss = compute_lm_loss(logits, y, mask)
-        boundary_bool = boundary_prob >= model.boundary_threshold
+        boundary_bool = boundary_prob >= boundary_threshold
         lb_loss = load_balancing_loss(
             boundary_prob,
             boundary_bool,
@@ -269,6 +269,7 @@ def main():
         for step_loss, step_tokens in train_one_epoch(
             model, train_smiles, config, optimizer, scheduler, device,
             shuffle_seed=config.train.seed + global_step,
+            boundary_threshold=raw_model.boundary_threshold,
         ):
             global_step += 1
             window_loss += step_loss * step_tokens
@@ -284,7 +285,7 @@ def main():
             t0 = time.time()
             # DDP: only rank-0 runs eval, then broadcast val loss
             if is_main:
-                val = evaluate(model, val_smiles, config, device)
+                val = evaluate(raw_model, val_smiles, config, device)
                 val_loss_tensor = torch.tensor(val["loss"], device=device)
             else:
                 val_loss_tensor = torch.tensor(0.0, device=device)

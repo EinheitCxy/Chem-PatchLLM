@@ -66,7 +66,7 @@ def main():
     model = ChemPatchLLM(config.model).to(device)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
-    print(f"Loaded checkpoint (epoch {ckpt.get('epoch', '?')}, val_bpc={ckpt.get('val_bpc', '?')})")
+    print(f"Loaded checkpoint (step {ckpt.get('step', '?')}, val_bpc={ckpt.get('val_bpc', '?')})")
 
     prompt_bytes = [BOS_ID] + list(args.prompt.encode("utf-8")) if args.prompt else [BOS_ID]
 
